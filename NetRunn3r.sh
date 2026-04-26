@@ -39,22 +39,26 @@ NUCLEI_ONLY=false
 PASSIVE_ONLY=true
 URL_PARALLEL=true
 STRICT_SCOPE=true
+FAST_PROBE=false
 
 # Politeness / anti-ban defaults (tune for each program policy)
 HTTPX_PORTS="80,443,8080,8000,8443,8888"
-HTTPX_RL=20
-HTTPX_THREADS=15
+HTTPX_RL=150
+HTTPX_THREADS=100
 KATANA_DELAY=800
 KATANA_RL=12
-GAU_THREADS=3
-ARJUN_THREADS=4
-DALFOX_WORKERS=4
-FFUF_RATE=30
-NUCLEI_RATE=20
-NUCLEI_BULK=15
+GAU_THREADS=5
+ARJUN_THREADS=10
+DALFOX_WORKERS=10
+FFUF_RATE=50
+NUCLEI_RATE=50
+NUCLEI_BULK=25
 KATANA_TIMEOUT_SEC=1800
 GAU_TIMEOUT_PER_ROOT_SEC=240
 WAYBACK_TIMEOUT_PER_ROOT_SEC=180
+
+WAF_DETECTED=false
+HISTORY_DIR="${HOME}/.recon_history"
 
 MAX_LIVE_FOR_CONTENT=12
 MAX_URLS_FOR_ACTIVE_SCAN=3000
@@ -95,6 +99,7 @@ usage() {
   echo "  --nuclei-only         Run only nuclei in vuln stage"
   echo "  --no-parallel-url     Force sequential URL discovery (katana then gau)"
   echo "  --no-strict-scope     Do not enforce root-domain scope filtering"
+  echo "  --fast-probe          Use aggressive httpx settings (RL=300, Ports=80,443)"
   echo "  --notify-config       Path to notify provider config"
   echo "  -h, --help            Show this help"
   echo ""
@@ -120,6 +125,7 @@ while [[ $# -gt 0 ]]; do
     --nuclei-only)     NUCLEI_ONLY=true; shift ;;
     --no-parallel-url) URL_PARALLEL=false; shift ;;
     --no-strict-scope) STRICT_SCOPE=false; shift ;;
+    --fast-probe)      FAST_PROBE=true; shift ;;
     --notify-config)   NOTIFY_PROVIDER_CONFIG="$2"; shift 2 ;;
     -h|--help)         usage ;;
     *) err "Unknown argument: $1"; usage ;;
@@ -142,6 +148,7 @@ normalize_domain() {
 safe_root="$(normalize_domain "$DOMAIN")"
 [[ -z "$OUTPUT_DIR" ]] && OUTPUT_DIR="./recon_${safe_root}_${DATE}"
 mkdir -p "${OUTPUT_DIR}"/{scope,subs,hosts,urls,content,params,vulns,screenshots,logs}
+mkdir -p "$HISTORY_DIR"
 PARAM_SEEN_FILE="${OUTPUT_DIR}/params/.seen_param_candidates.txt"
 VULN_SEEN_FILE="${OUTPUT_DIR}/vulns/.seen_vuln_urls.txt"
 touch "$PARAM_SEEN_FILE" "$VULN_SEEN_FILE"
@@ -234,8 +241,8 @@ filter_unseen_lines() {
 }
 
 check_tools() {
-  local required=(subfinder katana gau nuclei)
-  local optional_common=(notify amass assetfinder waybackpack gowitness interactsh-client corsy)
+  local required=(subfinder katana gau nuclei naabu)
+  local optional_common=(notify amass assetfinder waybackpack gowitness interactsh-client corsy wafw00f s3scanner trufflehog)
   local optional_active=(ffuf arjun dalfox ghauri)
   local optional=("${optional_common[@]}")
   local missing_req=() missing_opt=()
@@ -300,14 +307,14 @@ notify_send() {
   local title="$1"
   local body="$2"
   local severity="${3:-info}"
-  local icon="[i]"
+  local icon="ℹ️"
   local notify_id="recon"
 
   case "$severity" in
-    critical) icon="[CRIT]" ;;
-    high) icon="[HIGH]" ;;
-    medium) icon="[MED]" ;;
-    *) icon="[INFO]" ;;
+    critical) icon="🚨" ;;
+    high)     icon="🔥" ;;
+    medium)   icon="⚠️" ;;
+    *)        icon="ℹ️" ;;
   esac
 
   local timestamp
@@ -315,10 +322,10 @@ notify_send() {
 
   local msg
   msg=$(cat <<EOF
-## ${icon} ${title}
-**Target:** \`${DOMAIN}\`
-**Stage:** \`${CURRENT_STAGE}\`
-**Time:** \`${timestamp}\`
+### ${icon} ${title}
+> **Target:** \`${DOMAIN}\`
+> **Stage:** \`${CURRENT_STAGE}\`
+> **Clock:** \`${timestamp}\`
 
 ${body}
 EOF
@@ -327,7 +334,7 @@ EOF
   case "$CURRENT_STAGE" in
     startup|report-generation) notify_id="general" ;;
     scope-ingestion|live-host-validation|url-endpoint-discovery|triage|visual-recon) notify_id="recon" ;;
-    passive-recon|content-discovery|parameter-discovery) notify_id="enum" ;;
+    passive-recon|content-discovery|parameter-discovery|js-analysis) notify_id="enum" ;;
     automated-vulnerability-scan|targeted-checks) notify_id="vuln" ;;
     *) notify_id="recon" ;;
   esac
@@ -358,7 +365,7 @@ resolve_notify_id() {
   case "$CURRENT_STAGE" in
     startup|report-generation) notify_id="general" ;;
     scope-ingestion|live-host-validation|url-endpoint-discovery|triage|visual-recon) notify_id="recon" ;;
-    passive-recon|content-discovery|parameter-discovery) notify_id="enum" ;;
+    passive-recon|content-discovery|parameter-discovery|js-analysis) notify_id="enum" ;;
     automated-vulnerability-scan|targeted-checks) notify_id="vuln" ;;
     *) notify_id="recon" ;;
   esac
@@ -393,10 +400,9 @@ notify_pipe_file() {
     local notify_id
     notify_id="$(resolve_notify_id "$severity" "$title")"
     {
-      echo "## [DETAILS] ${title}"
-      echo "**File:** \`${file##*/}\`"
-      echo "**Target:** \`${DOMAIN}\`"
-      echo "**Stage:** \`${CURRENT_STAGE}\`"
+      echo "### 📄 ${title}"
+      echo "> **File:** \`${file##*/}\`"
+      echo "> **Target:** \`${DOMAIN}\`"
       echo ""
       cat "$file"
       } | notify -silent -bulk -provider-config "$NOTIFY_PROVIDER_CONFIG" -id "$notify_id" -char-limit 2000 || warn "notify file push failed for ${file##*/}"
@@ -420,12 +426,14 @@ notify_result_snapshot() {
 
   local sample_file="${TMP_DIR}/sample_${RANDOM}.txt"
   {
-    echo "## [SUMMARY] ${title}"
-    echo "**File:** \`${file##*/}\`"
-    echo "**Count:** \`${count}\`"
+    echo "### 📊 ${title}"
+    echo "> **File:** \`${file##*/}\`"
+    echo "> **Count:** \`${count}\`"
     echo ""
-    echo "Top ${max_lines}:"
+    echo "**Top ${max_lines}:**"
+    echo '```'
     safe_head "$file" "$max_lines"
+    echo '```'
   } > "$sample_file"
 
   notify_send "$title" "${count} result(s) in ${file##*/}" "$severity"
@@ -538,7 +546,32 @@ stage_subdomain_enum() {
   local count
   count=$(safe_count "${out}/all_subs.txt")
   success "Subdomain enumeration complete: ${count} unique assets"
-  notify_result_snapshot "Subdomains found" "${out}/all_subs.txt" "medium" 25
+
+  # Delta Recon Logic
+  local history_file="${HISTORY_DIR}/${safe_root}_subs.txt"
+  if [[ -f "$history_file" ]]; then
+    local delta_file="${out}/new_subs.txt"
+    grep -vFf "$history_file" "${out}/all_subs.txt" > "$delta_file" || true
+    local new_count
+    new_count=$(safe_count "$delta_file")
+    if (( new_count > 0 )); then
+      notify_send "New Subdomains Found" "🚨 ${new_count} new assets since last run!" "high"
+      notify_result_snapshot "New assets" "$delta_file" "high" 20
+    fi
+  fi
+  cat "${out}/all_subs.txt" >> "$history_file"
+  sort -u "$history_file" -o "$history_file"
+
+  notify_result_snapshot "Subdomains found" "${out}/all_subs.txt" "info" 25
+}
+
+stage_progressive_stream() {
+  local host="$1"
+  local stream_out="${OUTPUT_DIR}/urls/streaming_katana.txt"
+  
+  log "Stream-Crawl: starting on ${host}"
+  # Run a fast katana crawl in background
+  katana -u "$host" -silent -depth 1 -o "${TMP_DIR}/stream_$(echo $host | sed 's#https\?://##; s#/#_#g').txt" 2>/dev/null &
 }
 
 stage_live_hosts() {
@@ -552,53 +585,67 @@ stage_live_hosts() {
     return
   fi
 
-  log "httpx with conservative limits (rl=${HTTPX_RL}, threads=${HTTPX_THREADS})"
+  if "$FAST_PROBE"; then
+    HTTPX_RL=300
+    HTTPX_THREADS=200
+    HTTPX_PORTS="80,443"
+    warn "FAST_PROBE enabled: RL=300, Threads=200, Ports=80,443"
+  fi
+
+  log "httpx streaming live hosts to background tasks..."
+  : > "${out}/live_urls.txt"
+  
+  # Stream httpx output to process hosts as they are found
   "$HTTPX_CMD" -l "$in" \
     -ports "$HTTPX_PORTS" \
-    -silent -status-code -title -tech-detect \
-    -follow-redirects \
+    -silent -follow-redirects \
     -rl "$HTTPX_RL" \
     -t "$HTTPX_THREADS" \
-    -retries 2 \
-    -o "${out}/live_full.txt" 2>/dev/null || true
-
-  if [[ -s "${out}/live_full.txt" ]]; then
-    awk '{print $1}' "${out}/live_full.txt" | sort -u > "${out}/live_urls.txt"
-  else
-    warn "httpx returned no output file/data on custom ports; retrying with probe mode"
-    "$HTTPX_CMD" -l "$in" \
-      -silent \
-      -probe \
-      -status-code \
-      -title \
-      -follow-redirects \
-      -rl "$HTTPX_RL" \
-      -t "$HTTPX_THREADS" \
-      -retries 1 \
-      -o "${out}/live_full_fallback.txt" 2>/dev/null || true
-
-    if [[ -s "${out}/live_full_fallback.txt" ]]; then
-      awk '{print $1}' "${out}/live_full_fallback.txt" | sort -u > "${out}/live_urls.txt"
-      cp "${out}/live_full_fallback.txt" "${out}/live_full.txt"
-      warn "Fallback probe mode found live hosts"
-    else
-      warn "httpx fallback also returned no data; writing empty live_urls.txt and continuing"
-      : > "${out}/live_full.txt"
-      : > "${out}/live_urls.txt"
-    fi
-  fi
+    -retries 1 \
+    -timeout 5 2>/dev/null | while read -r url; do
+      echo "$url" >> "${out}/live_urls.txt"
+      # Every 5 hosts, start a progressive crawl
+      local current_count
+      current_count=$(wc -l < "${out}/live_urls.txt")
+      if (( current_count % 5 == 0 )); then
+        stage_progressive_stream "$url"
+      fi
+    done
 
   local count
   count=$(safe_count "${out}/live_urls.txt")
-  success "Live hosts: ${count}"
-  notify_send "Live hosts" "${count} responsive hosts" "info"
-  notify_result_snapshot "Live hosts list" "${out}/live_urls.txt" "info" 20
+  success "Live hosts found: ${count}. Background crawls initiated."
+  notify_send "Live hosts" "${count} responsive hosts (Streaming active)" "info"
+  cooldown
+}
+
+stage_service_discovery() {
+  set_stage "service-discovery"
+  banner "STAGE 3 - Service Discovery (Naabu)"
+  local in="${OUTPUT_DIR}/subs/all_subs.txt"
+  local out="${OUTPUT_DIR}/hosts"
+
+  if [[ ! -s "$in" ]]; then
+    warn "No subdomains, skipping service discovery"
+    return
+  fi
+
+  log "Running naabu for port discovery (Top 100 ports)"
+  naabu -l "$in" -top-ports 100 -silent -o "${out}/naabu_ports.txt" 2>/dev/null || true
+
+  if [[ -s "${out}/naabu_ports.txt" ]]; then
+    local port_count
+    port_count=$(safe_count "${out}/naabu_ports.txt")
+    success "Service discovery complete: ${port_count} open ports found"
+    notify_send "Services Found" "📡 ${port_count} open services discovered (naabu)" "info"
+    notify_result_snapshot "Open services" "${out}/naabu_ports.txt" "info" 15
+  fi
   cooldown
 }
 
 stage_url_discovery() {
   set_stage "url-endpoint-discovery"
-  banner "STAGE 3 - URL and Endpoint Discovery"
+  banner "STAGE 4 - URL and Endpoint Discovery"
   local live="${OUTPUT_DIR}/hosts/live_urls.txt"
   local roots="${OUTPUT_DIR}/scope/roots.txt"
   local out="${OUTPUT_DIR}/urls"
@@ -611,12 +658,12 @@ stage_url_discovery() {
     return
   fi
 
-  notify_send "Stage 3 started" "URL discovery from ${live_count} live hosts / ${root_count} roots" "info"
+  notify_send "Stage 4 started" "URL discovery from ${live_count} live hosts / ${root_count} roots" "info"
 
   local stage3_live_list="${TMP_DIR}/stage3_live_hosts.txt"
   head -n "$MAX_LIVE_FOR_URL_DISCOVERY" "$live" > "$stage3_live_list"
   if (( live_count > MAX_LIVE_FOR_URL_DISCOVERY )); then
-    warn "Stage 3 capping live hosts from ${live_count} to ${MAX_LIVE_FOR_URL_DISCOVERY} for safety"
+    warn "Stage 4 capping live hosts from ${live_count} to ${MAX_LIVE_FOR_URL_DISCOVERY} for safety"
   fi
 
   if "$URL_PARALLEL"; then
@@ -652,16 +699,17 @@ stage_url_discovery() {
   if "$PROGRESSIVE_STAGES" && ! "$PASSIVE_ONLY"; then
     local phase1_count
     phase1_count=$(safe_count "${out}/all_urls.txt")
-    notify_send "Stage 3 progressive wave" "Launching early Stage 5/6 scan on ${phase1_count} URLs from katana+gau" "medium"
+    notify_send "Stage 4 progressive wave" "Launching early Stage 6/8/9 scan on ${phase1_count} URLs" "medium"
+    stage_js_analysis
     stage_param_discovery
     stage_vuln_scan
     set_stage "url-endpoint-discovery"
   fi
 
   if "$SKIP_WAYBACK"; then
-    warn "Skipping waybackpack in Stage 3 (--skip-wayback)"
+    warn "Skipping waybackpack in Stage 4 (--skip-wayback)"
   elif command -v waybackpack &>/dev/null; then
-    notify_send "Stage 3 progress" "katana + gau phase completed, running waybackpack (bounded)" "info"
+    notify_send "Stage 4 progress" "katana + gau phase completed, running waybackpack (bounded)" "info"
     : > "${out}/wayback.txt"
     head -n "$MAX_ROOTS_FOR_ARCHIVE" "$roots" > "${TMP_DIR}/stage3_archive_roots.txt"
     while IFS= read -r root; do
@@ -669,7 +717,7 @@ stage_url_discovery() {
       run_with_timeout "$WAYBACK_TIMEOUT_PER_ROOT_SEC" waybackpack "$root" --list --to-date "$(date +%Y%m%d)" >> "${out}/wayback.txt" 2>/dev/null || true
     done < "${TMP_DIR}/stage3_archive_roots.txt"
     if (( root_count > MAX_ROOTS_FOR_ARCHIVE )); then
-      warn "Stage 3 archive roots capped from ${root_count} to ${MAX_ROOTS_FOR_ARCHIVE}"
+      warn "Stage 4 archive roots capped from ${root_count} to ${MAX_ROOTS_FOR_ARCHIVE}"
     fi
   fi
 
@@ -683,13 +731,69 @@ stage_url_discovery() {
   count=$(safe_count "${out}/all_urls.txt")
   success "URLs discovered: ${count}"
   notify_send "URL corpus" "${count} unique URLs" "info"
-  notify_result_snapshot "URL corpus generated" "${out}/all_urls.txt" "medium" 25
+  notify_result_snapshot "URL corpus generated" "${out}/all_urls.txt" "info" 25
+  cooldown
+}
+
+stage_cloud_storage() {
+  set_stage "cloud-storage"
+  banner "STAGE 5 - Cloud Storage Enumeration"
+  local roots="${OUTPUT_DIR}/scope/roots.txt"
+  local out="${OUTPUT_DIR}/vulns"
+
+  if [[ ! -s "$roots" ]]; then
+    return
+  fi
+
+  log "Running s3scanner on root domains"
+  s3scanner -bucket-file "$roots" 2>/dev/null | grep "\[found\]" > "${out}/s3_buckets.txt" || true
+
+  if [[ -s "${out}/s3_buckets.txt" ]]; then
+    local bucket_count
+    bucket_count=$(safe_count "${out}/s3_buckets.txt")
+    success "Cloud enumeration complete: ${bucket_count} buckets found"
+    notify_send "Cloud Buckets" "☁️ ${bucket_count} storage buckets identified!" "medium"
+    notify_result_snapshot "Discovered buckets" "${out}/s3_buckets.txt" "medium" 15
+  fi
+  cooldown
+}
+
+stage_js_analysis() {
+  set_stage "js-analysis"
+  banner "STAGE 6 - JS Analysis & Secret Discovery"
+  local urls="${OUTPUT_DIR}/urls/all_urls.txt"
+  local out="${OUTPUT_DIR}/vulns"
+
+  if [[ ! -s "$urls" ]]; then
+    warn "No URLs for JS analysis"
+    return
+  fi
+
+  grep -Ei '\.js(\?|$)' "$urls" | sort -u > "${TMP_DIR}/js_files.txt" || true
+  
+  if [[ -s "${TMP_DIR}/js_files.txt" ]]; then
+    local js_count
+    js_count=$(wc -l < "${TMP_DIR}/js_files.txt")
+    log "Analyzing ${js_count} JS files for secrets/endpoints"
+    nuclei -l "${TMP_DIR}/js_files.txt" -tags token,exposure,secret -severity info,low,medium,high -rl "$NUCLEI_RATE" -o "${out}/js_secrets_nuclei.txt" 2>/dev/null || true
+    
+    if command -v trufflehog &>/dev/null; then
+      log "Running trufflehog on JS endpoints"
+      while IFS= read -r js_url; do
+        trufflehog filesystem "${js_url}" --only-verified --json >> "${out}/trufflehog_secrets.json" 2>/dev/null || true
+      done < "${TMP_DIR}/js_files.txt"
+    fi
+
+    if [[ -s "${out}/js_secrets_nuclei.txt" || -s "${out}/trufflehog_secrets.json" ]]; then
+      notify_send "JS Secrets Found" "🔑 Potential exposures found in JS files (nuclei/trufflehog)" "high"
+    fi
+  fi
   cooldown
 }
 
 stage_content_discovery() {
   set_stage "content-discovery"
-  banner "STAGE 4 - Content Discovery"
+  banner "STAGE 7 - Content Discovery"
   local live="${OUTPUT_DIR}/hosts/live_urls.txt"
   local out="${OUTPUT_DIR}/content"
 
@@ -741,7 +845,7 @@ stage_content_discovery() {
 
 stage_param_discovery() {
   set_stage "parameter-discovery"
-  banner "STAGE 5 - Parameter Discovery"
+  banner "STAGE 8 - Parameter Discovery"
   local urls="${OUTPUT_DIR}/urls/all_urls.txt"
   local out="${OUTPUT_DIR}/params"
 
@@ -779,18 +883,18 @@ stage_param_discovery() {
   local batch_tag
   batch_tag="$(date +%H%M%S)_$RANDOM"
   local param_batch="${out}/params_${batch_tag}.json"
-  arjun -i "$param_input" -t "$ARJUN_THREADS" --rate-limit 8 -o "$param_batch" 2>/dev/null || true
+  arjun -i "$param_input" -t "$ARJUN_THREADS" --rate-limit 20 -o "$param_batch" 2>/dev/null || true
   if [[ -s "$param_batch" ]]; then
     cp "$param_batch" "${out}/params.json"
   fi
   success "Parameter discovery complete"
-  notify_send "Parameter discovery done" "Processed ${count} candidate URLs" "medium"
+  notify_send "Parameter discovery done" "Processed ${count} candidate URLs" "info"
   cooldown
 }
 
 stage_vuln_scan() {
   set_stage "automated-vulnerability-scan"
-  banner "STAGE 6 - Automated Vulnerability Scan"
+  banner "STAGE 9 - Automated Vulnerability Scan"
   local urls="${OUTPUT_DIR}/urls/all_urls.txt"
   local out="${OUTPUT_DIR}/vulns"
 
@@ -822,16 +926,16 @@ stage_vuln_scan() {
   batch_tag="$(date +%H%M%S)_$RANDOM"
   local nuclei_batch="${out}/nuclei_${batch_tag}.txt"
 
-  log "nuclei first (broad coverage, low rate)"
+  log "nuclei first (broad coverage, moderate rate)"
   nuclei \
     -l "$active_input" \
     -t "${HOME}/nuclei-templates/" \
     -severity low,medium,high,critical \
     -rl "$NUCLEI_RATE" \
     -bulk-size "$NUCLEI_BULK" \
-    -c 15 \
+    -c 50 \
     -timeout 10 \
-    -retries 2 \
+    -retries 1 \
     -o "$nuclei_batch" \
     2>/dev/null || true
 
@@ -888,7 +992,7 @@ stage_vuln_scan() {
 
 stage_targeted() {
   set_stage "targeted-checks"
-  banner "STAGE 7 - Targeted Checks (Conditional)"
+  banner "STAGE 10 - Targeted Checks (Conditional)"
   local live_full="${OUTPUT_DIR}/hosts/live_full.txt"
   local urls="${OUTPUT_DIR}/urls/all_urls.txt"
   local out="${OUTPUT_DIR}/vulns"
@@ -910,7 +1014,7 @@ stage_targeted() {
     grep -iE 'graphql|/gql|/api/graph' "$urls" | sort -u > "${out}/graphql_endpoints.txt" || true
     local gql_count
     gql_count=$(wc -l < "${out}/graphql_endpoints.txt" 2>/dev/null || echo 0)
-    [[ "$gql_count" -gt 0 ]] && notify_send "GraphQL endpoints" "${gql_count} endpoints for manual review" "medium"
+    [[ "$gql_count" -gt 0 ]] && notify_send "GraphQL endpoints" "${gql_count} endpoints for manual review" "info"
   fi
 
   if [[ -n "$SMUGGLER_CMD" ]]; then
@@ -927,7 +1031,7 @@ stage_targeted() {
 
 stage_screenshots() {
   set_stage "visual-recon"
-  banner "STAGE 8 - Visual Recon"
+  banner "STAGE 11 - Visual Recon"
   local live="${OUTPUT_DIR}/hosts/live_urls.txt"
   local out="${OUTPUT_DIR}/screenshots"
 
@@ -950,7 +1054,7 @@ stage_screenshots() {
 
 stage_triage() {
   set_stage "triage"
-  banner "STAGE 9 - Triage and Signal Reduction"
+  banner "STAGE 12 - Triage and Signal Reduction"
   local urls="${OUTPUT_DIR}/urls/all_urls.txt"
   local out="${OUTPUT_DIR}/urls"
 
@@ -968,9 +1072,34 @@ stage_triage() {
   ip_count=$(safe_count "${out}/interesting_params.txt")
   sp_count=$(safe_count "${out}/sensitive_endpoints.txt")
   success "Triage complete: ${ip_count} interesting params, ${sp_count} sensitive endpoints"
-  notify_send "Triage done" "${ip_count} interesting params | ${sp_count} sensitive endpoints" "medium"
-  notify_result_snapshot "Interesting parameters" "${out}/interesting_params.txt" "medium" 20
-  notify_result_snapshot "Sensitive endpoints" "${out}/sensitive_endpoints.txt" "medium" 20
+  notify_send "Triage done" "${ip_count} interesting params | ${sp_count} sensitive endpoints" "info"
+  notify_result_snapshot "Interesting parameters" "${out}/interesting_params.txt" "info" 20
+  notify_result_snapshot "Sensitive endpoints" "${out}/sensitive_endpoints.txt" "info" 20
+}
+
+check_waf() {
+  if "$PASSIVE_ONLY"; then return; fi
+  local live="${OUTPUT_DIR}/hosts/live_urls.txt"
+  if [[ ! -s "$live" ]]; then return; fi
+  
+  if command -v wafw00f &>/dev/null; then
+    log "Checking for WAF to adjust politeness"
+    local sample
+    sample=$(head -n 3 "$live")
+    for u in $sample; do
+      if wafw00f "$u" 2>/dev/null | grep -qi "is behind"; then
+        warn "WAF detected on $u. Enabling extra politeness mode."
+        FFUF_RATE=10
+        NUCLEI_RATE=10
+        HTTPX_RL=20
+        HTTPX_THREADS=15
+        KATANA_DELAY=1500
+        STAGE_COOLDOWN_MIN=5
+        STAGE_COOLDOWN_MAX=10
+        break
+      fi
+    done
+  fi
 }
 
 generate_report() {
@@ -992,7 +1121,7 @@ generate_report() {
 
   local scope_roots scope_wild recon_subs recon_live recon_urls
   local vulns_hc vulns_all vulns_xss vulns_sqli
-  local triage_ip triage_sensitive
+  local triage_ip triage_sensitive services_count cloud_buckets
 
   scope_roots=$(safe_count "${OUTPUT_DIR}/scope/roots.txt")
   scope_wild=$(safe_count "${OUTPUT_DIR}/scope/wildcards.txt")
@@ -1005,6 +1134,8 @@ generate_report() {
   vulns_sqli=$(safe_count "${OUTPUT_DIR}/vulns/sqli_ghauri.txt")
   triage_ip=$(safe_count "${OUTPUT_DIR}/urls/interesting_params.txt")
   triage_sensitive=$(safe_count "${OUTPUT_DIR}/urls/sensitive_endpoints.txt")
+  services_count=$(safe_count "${OUTPUT_DIR}/hosts/naabu_ports.txt")
+  cloud_buckets=$(safe_count "${OUTPUT_DIR}/vulns/s3_buckets.txt")
 
   {
     echo "============================================"
@@ -1020,9 +1151,13 @@ generate_report() {
     echo "roots:     ${scope_roots}"
     echo "wildcards: ${scope_wild}"
     echo ""
-    echo "[Recon]"
+    echo "[Infrastructure]"
     echo "subdomains: ${recon_subs}"
     echo "live hosts: ${recon_live}"
+    echo "open ports: ${services_count}"
+    echo "S3 buckets: ${cloud_buckets}"
+    echo ""
+    echo "[Recon]"
     echo "urls:       ${recon_urls}"
     echo ""
     echo "[Vulns]"
@@ -1073,8 +1208,8 @@ generate_report() {
     echo "<section class=\"hero\"><h1>BBP Automate Report</h1><div class=\"meta\">Type: ${completion_label} | Status: ${pipeline_status} | Target: ${DOMAIN} | Generated: $(date) | Passive only: ${PASSIVE_ONLY}</div></section>"
     echo "<section class=\"grid\">"
     echo "  <div class=\"card\"><div class=\"k\">Subdomains</div><div class=\"v\">${recon_subs}</div></div>"
-    echo "  <div class=\"card\"><div class=\"k\">Live Hosts</div><div class=\"v\">${recon_live}</div></div>"
-    echo "  <div class=\"card\"><div class=\"k\">URLs</div><div class=\"v\">${recon_urls}</div></div>"
+    echo "  <div class=\"card\"><div class=\"k\">Services</div><div class=\"v\">${services_count}</div></div>"
+    echo "  <div class=\"card\"><div class=\"k\">Cloud Buckets</div><div class=\"v\">${cloud_buckets}</div></div>"
     echo "  <div class=\"card\"><div class=\"k\">Nuclei High/Critical</div><div class=\"v danger\">${vulns_hc}</div></div>"
     echo "  <div class=\"card\"><div class=\"k\">Interesting Params</div><div class=\"v warn\">${triage_ip}</div></div>"
     echo "  <div class=\"card\"><div class=\"k\">Sensitive Endpoints</div><div class=\"v warn\">${triage_sensitive}</div></div>"
@@ -1134,7 +1269,11 @@ main() {
   ingest_scope
   stage_subdomain_enum
   stage_live_hosts
+  check_waf
+  stage_service_discovery
   stage_url_discovery
+  stage_cloud_storage
+  stage_js_analysis
   stage_content_discovery
   stage_param_discovery
   stage_vuln_scan
